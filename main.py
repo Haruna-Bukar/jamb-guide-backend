@@ -1,6 +1,4 @@
 """
-JAMB Guide API  (Student project. Not affiliated with JAMB.)
-
 How /chat works:
   1. Look for a match in the Google Sheet "brain" (verified answers).
   2. If nothing matches, ask Gemini with a strict prompt (AI answer).
@@ -10,6 +8,7 @@ import json
 import os
 import re
 import time
+from difflib import SequenceMatcher
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -69,7 +68,10 @@ def load_brain():
                 {
                     "question": str(r["question"]),
                     "answer": str(r["answer"]),
-                    # store each keyword as a set of clean words
+                    "question_clean": clean_text(r["question"]),
+                    # each keyword as plain clean text (used for near-exact matching)
+                    "keyword_texts": [clean_text(k) for k in keywords],
+                    # each keyword as a set of clean words (used for word matching)
                     "keywords": [set(clean_text(k).split()) for k in keywords],
                 }
             )
@@ -82,25 +84,66 @@ def load_brain():
     return _brain_cache["rows"]
 
 
+# Words that appear in almost every question. They do NOT count as evidence
+# that a sheet row answers the question (this stopped the "same answer every time" problem).
+GENERIC_WORDS = set("""
+a an the is are was were be am do does did can could should would will shall may might
+i me my mine we our you your it its this that these those there here
+how what when where which who whom why
+to of in on at for from with without by about as into over under
+and or but if so than then also not no yes
+please pls tell show give help know need want get got make use using like
+jamb utme
+""".split())
+
+MIN_COVERAGE = 0.7  # at least 70% of the meaningful words must be explained by the row
+
+
+def meaningful_words(text: str):
+    """The words in a message that actually carry meaning."""
+    return {w for w in clean_text(text).split() if w not in GENERIC_WORDS}
+
+
 def search_brain(user_message: str):
     """
-    Find the best matching row.
-    A keyword matches when ALL its words appear in the message (any order).
-    A longer keyword is worth more points, so specific questions win.
-    Returns (row, score) or (None, 0).
-    """
-    message_words = set(clean_text(user_message).split())
-    best_row, best_score = None, 0
+    Find the best matching row, or (None, 0, 0.0) so the app falls back to Gemini.
 
-    for row in load_brain():
+    Rule 1: if the message is almost the same as a row's question or keyword,
+            use that row.
+    Rule 2: otherwise match on meaningful words. A keyword matches when all of its
+            meaningful words are in the message. The row is used only if its matched
+            words cover at least half of the message's meaningful words.
+    """
+    msg_clean = clean_text(user_message)
+    msg_words = meaningful_words(user_message)
+    rows = load_brain()
+
+    # Rule 1: near-exact match
+    for row in rows:
+        for text in [row["question_clean"]] + row["keyword_texts"]:
+            if text and SequenceMatcher(None, msg_clean, text).ratio() >= 0.85:
+                return row, 10, 1.0
+
+    if not msg_words:
+        return None, 0, 0.0
+
+    # Rule 2: meaningful word matching
+    best_row, best_score, best_cov = None, 0, 0.0
+    for row in rows:
+        matched_words = set()
         score = 0
         for words in row["keywords"]:
-            if words and words.issubset(message_words):
-                score += len(words)
-        if score > best_score:
-            best_row, best_score = row, score
+            key_words = {w for w in words if w not in GENERIC_WORDS}
+            if key_words and key_words.issubset(msg_words):
+                matched_words |= key_words
+                score += len(key_words)
+        if score == 0:
+            continue
+        coverage = len(matched_words & msg_words) / len(msg_words)
+        if coverage >= MIN_COVERAGE and (coverage, score) > (best_cov, best_score):
+            best_row, best_score, best_cov = row, score, coverage
 
-    return best_row, best_score
+    return best_row, best_score, best_cov
 
 
 # ---------------------------------------------------------------
@@ -172,12 +215,12 @@ def chat(body: ChatRequest):
     user_message = body.message.strip()
 
     # Step 1: look in the Google Sheet
-    row, score = search_brain(user_message)
+    row, score, coverage = search_brain(user_message)
     if row is not None:
         return {
             "reply": row["answer"],
             "source": "sheet",
-            "confidence": "high" if score >= 3 else "medium",
+            "confidence": "high" if coverage >= 0.75 else "medium",
         }
 
     # Step 2: nothing found, so ask Gemini
@@ -210,3 +253,16 @@ def reload_sheet():
     """Force the API to download the sheet again (handy after you edit it)."""
     _brain_cache["loaded_at"] = 0.0
     return {"status": "ok", "rows_loaded": len(load_brain())}
+
+
+@app.get("/match")
+def match_debug(q: str):
+    """Test helper: shows which sheet row (if any) a question would match."""
+    row, score, coverage = search_brain(q)
+    return {
+        "question": q,
+        "matched_row": row["question"] if row else None,
+        "score": score,
+        "coverage": round(coverage, 2),
+        "result": "sheet" if row else "gemini",
+    }
